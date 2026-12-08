@@ -54,6 +54,16 @@ This benchmark tool allows testing Redis performance with various parameters:
 - `--tls-key-passphrase=PASS`: Passphrase for encrypted private key file
 - `--reject-unauthorized`: Reject unauthorized TLS/SSL certificates (default: true)
 
+- `--tls-protocols=TLSv1.3`: Enforce exact TLS 1.3; omission preserves runtime defaults
+- `--tls-groups=NAME`: Probe and require one named group (e.g. X25519 or X25519MLKEM768); requires exact TLS 1.3
+- `--tls-ciphersuites=NAME`: Require one TLS 1.3 AEAD suite
+- `--tls-servername=NAME`: SNI and certificate identity (also applies to cluster nodes)
+- `--tls-session-reuse`: Cache session tickets per worker/endpoint (default: false)
+- `--environment-file=FILE`: Attach independently collected server/provider/build evidence as labelled JSON
+
+All TLS runs automatically report actual handshake timing and outcomes, separately
+from command RTT. See [classical/hybrid comparison, read-only examples and limitations](docs/tls-benchmarking.md).
+
 ### Cluster Mode
 - `--oss-cluster-api-distribute-subscribers`: Enable Redis OSS Cluster mode (default: false)
 
@@ -62,11 +72,23 @@ This benchmark tool allows testing Redis performance with various parameters:
 - `--hit-rate=N`: Average hit rate percentage for GET and HGET operations (default: 100)
 - `--key-prefix=PREFIX`: Prefix for the keys used in the benchmark (default: "mixed-bench")
 
+- `--read-only`: Skip key preparation and send only GET/HGET (default: false)
+- `--reconnect-interval=N`: Reconnect each worker after N successful commands (default: 0, persistent)
+
 ### Monitoring and Output
 - `--measure-rtt-latency`: Enable/disable latency measurements (default: true)
 - `--json-out-file=FILE`: Write results to JSON file
 - `--client-update-tick=N`: Update interval for progress display in seconds (default: 1)
 
+- `--print-percentiles=LIST`: Handshake percentiles (default: 50,99,99.9); under-sampled tails are null
+
 ### Advanced Settings
 - `--rand-seed=N`: Random seed for reproducibility (default: 12345)
 - `--redis-timeout=N`: Redis connection timeout in milliseconds (default: 120000)
+
+- `--max-reconnect-attempts=N`: Bound recovery retries (default: 0, unlimited); initial controlled TLS errors fail immediately
+
+## TLS validation
+
+Run the local Docker matrix or `npm run test:tls` with `OPENSSL` and `REDIS_SERVER`
+pointing at suitable builds. See [test instructions](docs/tls-benchmarking.md#reproducing-validation-locally).

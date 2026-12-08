@@ -1,177 +1,268 @@
-import { createClient, createCluster, RedisClientOptions, RedisClusterOptions } from "redis";
-import { RedisSocketOptions } from "@redis/client/dist/lib/client/socket"
+import {
+  createClient,
+  createCluster,
+  RedisClientOptions,
+  RedisClusterOptions,
+  ErrorReply,
+} from "redis";
+import { RedisSocketOptions } from "@redis/client/dist/lib/client/socket";
 import { commanderRoutine, CommandStats } from "./commander";
-import { updateCLI, writeFinalResults, createRttHistogram, RttAccumulator } from "./metrics";
+import {
+  updateCLI,
+  writeFinalResults,
+  createRttHistogram,
+  RttAccumulator,
+} from "./metrics";
 import { RateLimiter } from "./rateLimiter";
-import seedrandom from "seedrandom";
 import { BenchmarkArgs } from "./config";
-import * as fs from 'fs';
+import { TlsBenchmark, tlsSettings } from "./tlsBenchmark";
+import { parsePercentiles } from "./tlsMetrics";
+import * as fs from "fs";
 
-interface CountRef {
-  value: number;
-}
+type Client =
+  | ReturnType<typeof createCluster>
+  | ReturnType<typeof createClient>;
 
-interface RunningRef {
-  value: boolean;
+async function collectServerMetadata(client: Client, observer: TlsBenchmark) {
+  const nodes =
+    "masters" in client
+      ? await Promise.all(
+          client.masters
+            .filter((node) => node.client)
+            .map((node) => client.nodeClient(node)),
+        )
+      : [client];
+  for (const node of nodes) {
+    if (!node.isReady) continue;
+    const socket = node.options?.socket as
+      | { host?: string; port?: number }
+      | undefined;
+    const endpoint = `${socket?.host}:${socket?.port}`;
+    const metadata: Record<string, unknown> = {
+      source: "read-only INFO server / CONFIG GET on existing connection",
+      collected_at: new Date().toISOString(),
+    };
+    try {
+      const info = await node.info("server");
+      const fields = Object.fromEntries(
+        info
+          .split("\r\n")
+          .filter((line) => line.includes(":"))
+          .map((line) => {
+            const i = line.indexOf(":");
+            return [line.slice(0, i), line.slice(i + 1)];
+          }),
+      );
+      metadata.server = Object.fromEntries(
+        [
+          "redis_version",
+          "redis_build_id",
+          "redis_mode",
+          "os",
+          "arch_bits",
+          "gcc_version",
+          "openssl_version",
+        ].map((key) => [key, fields[key] || "unavailable"]),
+      );
+    } catch {
+      metadata.server = "unavailable: INFO denied or failed";
+    }
+    try {
+      metadata.tls_config = Object.assign(
+        {},
+        ...(await Promise.all(
+          [
+            "tls-groups",
+            "tls-protocols",
+            "tls-ciphersuites",
+            "tls-session-caching",
+            "tls-session-cache-timeout",
+          ].map((key) => node.configGet(key)),
+        )),
+      );
+    } catch {
+      metadata.tls_config = "unavailable: CONFIG GET denied or failed";
+    }
+    metadata.crypto_provider =
+      "unavailable: Redis does not expose loaded providers";
+    observer.addServerMetadata(endpoint, metadata);
+  }
 }
 
 export async function runBenchmark(argv: BenchmarkArgs): Promise<void> {
-  console.log(`redis-mixed-bench (node-redis version)`);
+  const controlled = !!(
+    argv["tls-protocols"] ||
+    argv["tls-groups"] ||
+    argv["tls-ciphersuites"]
+  );
+  const tlsOptions = tlsSettings(argv);
+  parsePercentiles(argv["print-percentiles"]);
+  const observer = argv.tls ? new TlsBenchmark(argv) : undefined;
+  console.log("redis-mixed-bench (node-redis version)");
   console.log(`Using random seed: ${argv["rand-seed"]}`);
-  Math.random = seedrandom(argv["rand-seed"].toString());
+  if (argv.tls)
+    console.log(
+      `TLS enabled: Node ${process.versions.node}, OpenSSL ${process.versions.openssl}`,
+    );
 
-  if (argv["measure-rtt-latency"]) {
-    console.log("RTT measurement enabled.");
-  }
-
-  if (argv.tls) {
-    console.log("TLS enabled.");
-    if (argv["tls-ca"]) console.log("Using CA certificate from:", argv["tls-ca"]);
-    if (argv["tls-cert"]) console.log("Using client certificate from:", argv["tls-cert"]);
-    if (argv["tls-key"]) console.log("Using client key from:", argv["tls-key"]);
-    if (argv["tls-key-passphrase"]) console.log("Using key passphrase:", argv["tls-key-passphrase"]);
-  }
-
-  // Shared mutable state (as references)
-  const totalMessagesRef: CountRef = { value: 0 };
-  const totalSubscribedRef: CountRef = { value: 0 };
-  const totalConnectsRef: CountRef = { value: 0 };
-  const isRunningRef: RunningRef = { value: true };
+  const totalMessagesRef = { value: 0 };
+  const totalConnectsRef = { value: 0 };
+  const isRunningRef = { value: true };
   const messageRateTs: number[] = [];
-
-  // Create rate limiter if specified
-  const rateLimiter = argv["rate-limit"] && argv["rate-limit"] > 0
-    ? new RateLimiter(argv["rate-limit"] / argv.clients) // Distribute rate limit across clients
-    : null;
-    
-  if (rateLimiter) {
-    console.log(`Rate limiting enabled: ${argv["rate-limit"]} ops/sec (${Math.ceil(argv["rate-limit"] / argv.clients)} per client)`);
-  }
-
-  // Create efficient RTT tracking
   const rttAccumulator = argv["measure-rtt-latency"]
     ? new RttAccumulator()
     : null;
-  // Create histogram for RTT recording
   const rttHistogram = argv["measure-rtt-latency"]
     ? createRttHistogram()
     : null;
-    
-  // Connect the accumulator with the histogram for direct recording
-  if (rttAccumulator && rttHistogram) {
-    rttAccumulator.setHistogram(rttHistogram);
-  }
-
-  // Create socket options with TLS configuration if enabled
+  if (rttAccumulator && rttHistogram) rttAccumulator.setHistogram(rttHistogram);
   const socketOptions: RedisSocketOptions = {
     host: argv.host,
     port: argv.port,
     connectTimeout: argv["redis-timeout"],
     tls: argv.tls,
-    rejectUnauthorized: argv["reject-unauthorized"] ? argv["reject-unauthorized"] : undefined,
-    key: argv["tls-key"] ? await fs.promises.readFile(argv["tls-key"], 'utf-8') : undefined,
-    passphrase: argv["tls-key-passphrase"] ? argv["tls-key-passphrase"] : undefined,
-    cert: argv["tls-cert"] ? await fs.promises.readFile(argv["tls-cert"], 'utf-8') : undefined,
-    ca: argv["tls-ca"] ? await fs.promises.readFile(argv["tls-ca"], 'utf-8') : undefined,
+    rejectUnauthorized: argv["reject-unauthorized"],
+    key: argv["tls-key"]
+      ? await fs.promises.readFile(argv["tls-key"])
+      : undefined,
+    passphrase: argv["tls-key-passphrase"] || undefined,
+    cert: argv["tls-cert"]
+      ? await fs.promises.readFile(argv["tls-cert"])
+      : undefined,
+    ca: argv["tls-ca"] ? await fs.promises.readFile(argv["tls-ca"]) : undefined,
+    ...tlsOptions,
   };
-
-  const clientOptions: RedisClientOptions = {
-    socket: socketOptions,
-    username: argv.user || undefined,
-    password: argv.a || undefined,
-    disableClientInfo: true
-  };
-
-  const clusterOptions: RedisClusterOptions = {
-    rootNodes: [
-      {
-        disableClientInfo: true,
-        socket: socketOptions
-      },
-    ],
-    useReplicas: false,
-    defaults: {
-      disableClientInfo: true,
+  const clients: Client[] = [];
+  const create = (id: string) => {
+    const options = { ...socketOptions };
+    // node-redis 4 invokes the strategy on each node's merged socket options.
+    options.reconnectStrategy = function (
+      this: { host?: string; port?: number },
+      retries,
+      cause,
+    ) {
+      if (
+        !isRunningRef.value ||
+        (controlled &&
+          (cause instanceof ErrorReply ||
+            !observer?.hasEstablished(id, this.host, this.port) ||
+            /SSL|TLS|CERT|UNABLE_TO_VERIFY/.test(
+              (cause as NodeJS.ErrnoException).code || "",
+            ))) ||
+        (argv["max-reconnect-attempts"] > 0 &&
+          retries >= argv["max-reconnect-attempts"])
+      )
+        return false;
+      return Math.min(retries * 50, 500);
+    };
+    const clientOptions: RedisClientOptions = {
+      socket: observer ? observer.tag(options, id) : options,
       username: argv.user || undefined,
       password: argv.a || undefined,
-      socket: socketOptions
-    },
-    minimizeConnections: true,
-  };
-
-  console.log(`Using ${argv["redis-timeout"]} redis-timeout`);
-
-  let clients: (ReturnType<typeof createCluster> | ReturnType<typeof createClient>)[] = [];
-
-  for (let i = 0; i <= argv.clients; i++) {
-    let client;
-    if (argv["oss-cluster-api-distribute-subscribers"] === true) {
-      client = createCluster(clusterOptions);
-    } else {
-      client = createClient(clientOptions);
-    }
-
+      disableClientInfo: true,
+    };
+    const clusterOptions: RedisClusterOptions = {
+      rootNodes: [clientOptions],
+      defaults: clientOptions,
+      useReplicas: false,
+      minimizeConnections: true,
+    };
+    const client = argv["oss-cluster-api-distribute-subscribers"]
+      ? createCluster(clusterOptions)
+      : createClient(clientOptions);
+    client.on("error", (error) => {
+      if (observer && error instanceof ErrorReply)
+        observer.metrics.redisErrors++;
+      if (
+        observer &&
+        error instanceof Error &&
+        error.constructor.name === "SocketClosedUnexpectedlyError"
+      )
+        observer.metrics.transportErrors++;
+      console.error(
+        "Redis connection error:",
+        error instanceof Error ? error.message : "unknown error",
+      );
+    });
     clients.push(client);
-  }
-  if (clients.length < 2) {
-    console.error("not enough clients");
-    process.exit(1);
-  }
-
-  const promises: Promise<CommandStats>[] = [];
-
-  if (argv["hit-rate"] > 100 || argv["hit-rate"] < 0) {
-    console.warn("hit-rate can't be higher than 100 or lower than 0, setting it to the default value");
+    return client;
+  };
+  const getKeys = Array.from(
+    { length: argv["keys-count"] },
+    (_, i) => `${argv["key-prefix"]}:string:${i}`,
+  );
+  const hgetKeys = Array.from(
+    { length: argv["keys-count"] },
+    (_, i) => `${argv["key-prefix"]}:hash:${i}`,
+  );
+  const hashField = `${argv["key-prefix"]}:field`;
+  if (argv["hit-rate"] < 0 || argv["hit-rate"] > 100) {
+    console.warn("hit-rate must be between 0 and 100; using 100");
     argv["hit-rate"] = 100;
   }
-
-  const getKeys: Array<string> = [];
-  const hgetKeys: Array<string> = [];
-  const hashField: string = `${argv["key-prefix"]}:field`
-
-  for (let i = 0; i < argv["keys-count"]; i++) {
-    getKeys.push(`${argv["key-prefix"]}:string:${i}`);
-    hgetKeys.push(`${argv["key-prefix"]}:hash:${i}`);
-  }
-
-  const prepClient = clients[0];
-  clients.shift();
-
-  console.log("preparing the server keys");
-  await prepClient.connect();
-
-  const deletePromises: Array<Promise<any>> = [];
-  for (let i = 0; i < argv["keys-count"]; i++) {
-    deletePromises.push(prepClient.del(getKeys[i]));
-    deletePromises.push(prepClient.hDel(hgetKeys[i], hashField));
-  }
-  await Promise.all(deletePromises);
-
-  const setKeys: Array<string> = [];
-  const hsetKeys: Array<string> = [];
-
-  const setKeysCount: number = Math.floor((argv["keys-count"] * (argv["hit-rate"] / 100)))
-
-  for (let i = 0; i < setKeysCount; i++) {
-    setKeys.push(getKeys[i]);
-    hsetKeys.push(hgetKeys[i]);
-  }
-
-  const setPromises: Array<Promise<any>> = [];
-  for (let i = 0; i < setKeysCount; i++) {
-    setPromises.push(prepClient.set(getKeys[i], "someValue"));
-    setPromises.push(prepClient.hSet(hgetKeys[i], hashField, "someValue"));
-  }
-  await Promise.all(setPromises);
-
-  await prepClient.disconnect()
-  console.log("preparation finished");
-
-  for (let clientId = 0; clientId < argv.clients; clientId++) {
-    promises.push(
-      commanderRoutine(
+  const count = Math.floor((argv["keys-count"] * argv["hit-rate"]) / 100);
+  const setKeys = getKeys.slice(0, count);
+  const hsetKeys = hgetKeys.slice(0, count);
+  let failed: unknown;
+  let resultsWritten = false;
+  const runStart = Date.now();
+  const routines: Promise<CommandStats>[] = [];
+  const extra = () => ({
+    Status: failed ? "failed" : "completed",
+    ...(observer ? { TLS: observer.summary() } : {}),
+    Workload: {
+      seed: argv["rand-seed"],
+      random_stream: "independent seed:client-index streams",
+      clients: argv.clients,
+      data_size: argv["data-size"],
+      keys_count: argv["keys-count"],
+      key_prefix: argv["key-prefix"],
+      hit_rate: argv["hit-rate"],
+      read_only: argv["read-only"],
+      reconnect_interval: argv["reconnect-interval"],
+      max_reconnect_attempts: argv["max-reconnect-attempts"],
+      test_time: argv["test-time"],
+      rate_limit: argv["rate-limit"],
+      redis_timeout: argv["redis-timeout"],
+      command_mix: argv["read-only"]
+        ? "GET/HGET equal probability"
+        : "SET/GET/HSET/HGET equal probability",
+    },
+  });
+  observer?.install();
+  try {
+    if (!argv["read-only"]) {
+      const prep = create("preparation");
+      console.log("preparing the server keys");
+      await prep.connect();
+      observer?.assertValid();
+      await Promise.all(
+        getKeys.flatMap((key, i) => [
+          prep.del(key),
+          prep.hDel(hgetKeys[i], hashField),
+        ]),
+      );
+      await Promise.all(
+        getKeys
+          .slice(0, count)
+          .flatMap((key, i) => [
+            prep.set(key, "someValue"),
+            prep.hSet(hgetKeys[i], hashField, "someValue"),
+          ]),
+      );
+      if (observer) await collectServerMetadata(prep, observer);
+      await prep.disconnect();
+      console.log("preparation finished");
+    }
+    for (let i = 0; i < argv.clients; i++) {
+      const client = create(`worker-${i}`);
+      const limiter =
+        argv["rate-limit"] > 0
+          ? new RateLimiter(argv["rate-limit"] / argv.clients)
+          : null;
+      const routine = commanderRoutine(
         argv["data-size"],
-        clients[clientId],
+        client,
         isRunningRef,
         totalMessagesRef,
         getKeys,
@@ -180,14 +271,28 @@ export async function runBenchmark(argv: BenchmarkArgs): Promise<void> {
         hsetKeys,
         hashField,
         rttAccumulator,
-        rateLimiter
-      )
-    );
-
-    totalConnectsRef.value++;
-  }
-
-  try {
+        limiter,
+        {
+          readOnly: argv["read-only"],
+          reconnectInterval: argv["reconnect-interval"],
+          seed: `${argv["rand-seed"]}:${i}`,
+          onRedisError: (error) => {
+            if (observer && error instanceof ErrorReply)
+              observer.metrics.redisErrors++;
+            observer?.assertValid();
+          },
+          onConnect: () => {
+            observer?.assertValid();
+            totalConnectsRef.value++;
+          },
+        },
+      );
+      routine.catch((error) => {
+        if (error?.code !== "BENCHMARK_STOPPED") failed = error;
+        isRunningRef.value = false;
+      });
+      routines.push(routine);
+    }
     const { startTime, now, perSecondStats } = await updateCLI(
       argv["client-update-tick"],
       0,
@@ -197,61 +302,66 @@ export async function runBenchmark(argv: BenchmarkArgs): Promise<void> {
       totalConnectsRef,
       messageRateTs,
       rttAccumulator,
-      rttHistogram
+      rttHistogram,
     );
-
-    // Wait for all routines to finish
-    console.log("Waiting for all clients to shut down cleanly...");
-    const clientStats = await Promise.all(promises);
-    
-    // Aggregate command statistics from all clients
-    const totalStats: CommandStats = {
-      set: 0,
-      get: 0,
-      hSet: 0,
-      hGet: 0
-    };
-    
-    // Sum up statistics from each client
-    for (const stats of clientStats) {
-      totalStats.set += stats.set;
-      totalStats.get += stats.get;
-      totalStats.hSet += stats.hSet;
-      totalStats.hGet += stats.hGet;
-    }
-    
-    // Log the combined command statistics
-    console.log('\nTotal Command Statistics (all clients):');
-    console.log(`SET commands: ${totalStats.set} (${(totalStats.set / totalMessagesRef.value * 100).toFixed(2)}%)`);
-    console.log(`GET commands: ${totalStats.get} (${(totalStats.get / totalMessagesRef.value * 100).toFixed(2)}%)`);
-    console.log(`HSET commands: ${totalStats.hSet} (${(totalStats.hSet / totalMessagesRef.value * 100).toFixed(2)}%)`);
-    console.log(`HGET commands: ${totalStats.hGet} (${(totalStats.hGet / totalMessagesRef.value * 100).toFixed(2)}%)`);
-    console.log(`Total commands: ${totalMessagesRef.value}`);
-
-    // THEN output final results
+    observer?.cancelPending();
+    const settled = await Promise.allSettled(routines);
+    const stats = settled.flatMap((item) =>
+      item.status === "fulfilled" ? [item.value] : [],
+    );
+    if (failed) throw failed;
+    observer?.assertValid();
+    const totals = stats.reduce(
+      (sum, item) => ({
+        set: sum.set + item.set,
+        get: sum.get + item.get,
+        hSet: sum.hSet + item.hSet,
+        hGet: sum.hGet + item.hGet,
+      }),
+      { set: 0, get: 0, hSet: 0, hGet: 0 },
+    );
+    console.log("Total Command Statistics:", totals);
+    if (observer)
+      for (const client of clients)
+        if (client.isOpen) await collectServerMetadata(client, observer);
+    observer?.finish();
     writeFinalResults(
       startTime,
       now,
       argv,
       totalMessagesRef.value,
-      totalSubscribedRef.value,
+      0,
       messageRateTs,
       rttHistogram,
-      perSecondStats
+      perSecondStats,
+      extra(),
     );
+    resultsWritten = true;
+  } catch (error) {
+    failed = error;
   } finally {
-    // Clean shutdown of Redis connection
-    console.log("Shutting down Redis connection...");
-    try {
-      for (let i = 0; i < argv.clients; i++) {
-        await clients[i].quit();
-      }
-      console.log("Redis connection closed successfully");
-    } catch (err) {
-      console.error("Error disconnecting Redis client:", err);
-    }
+    isRunningRef.value = false;
+    observer?.finish();
+    await Promise.allSettled(
+      clients
+        .filter((client) => client.isOpen)
+        .map((client) => client.disconnect()),
+    );
+    await Promise.allSettled(routines);
+    if (!resultsWritten)
+      writeFinalResults(
+        runStart,
+        Date.now(),
+        argv,
+        totalMessagesRef.value,
+        0,
+        messageRateTs,
+        rttHistogram,
+        [],
+        extra(),
+      );
+    if (observer)
+      console.log("TLS summary:", JSON.stringify(observer.summary()));
   }
-
-  // cleanly exit the process once done
-  process.exit(0);
+  if (failed) throw failed;
 }

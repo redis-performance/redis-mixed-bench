@@ -1,13 +1,13 @@
-import * as fs from 'fs';
-import * as hdr from 'hdr-histogram-js';
+import * as fs from "fs";
+import * as hdr from "hdr-histogram-js";
 
 interface BenchmarkConfig {
-  'measure-rtt-latency': boolean;
-  'json-out-file': string;
+  "measure-rtt-latency": boolean;
+  "json-out-file": string;
   host: string;
   port: number;
-  'oss-cluster-api-distribute-subscribers': boolean;
-  'rate-limit'?: number;
+  "oss-cluster-api-distribute-subscribers": boolean;
+  "rate-limit"?: number;
 }
 
 interface PerSecondStat {
@@ -28,6 +28,9 @@ interface BenchmarkResult {
   Addresses: string[];
   PerSecondStats: PerSecondStat[];
   RateLimit?: number;
+  TLS?: unknown;
+  Workload?: unknown;
+  Status?: string;
   RTTSummary?: {
     AvgMs: number;
     P50Ms: number;
@@ -62,7 +65,7 @@ export class RttAccumulator {
     if (value > 0) {
       this.sum += value;
       this.count++;
-      
+
       // If we have a histogram, record the value directly
       if (this.currentHistogram) {
         // Convert to microseconds for more precise measurements
@@ -84,15 +87,15 @@ export class RttAccumulator {
 
 export function createRttHistogram(): hdr.Histogram {
   return hdr.build({
-    lowestDiscernibleValue: 1,           // 1 microsecond minimum
-    highestTrackableValue: 60_000_000,   // 60 seconds in microseconds
-    numberOfSignificantValueDigits: 3    // Precision digits
+    lowestDiscernibleValue: 1, // 1 microsecond minimum
+    highestTrackableValue: 60_000_000, // 60 seconds in microseconds
+    numberOfSignificantValueDigits: 3, // Precision digits
   });
 }
 
 function formatRow(row: (string | number)[]): string {
   const widths = [6, 15, 14, 14, 22, 14];
-  return row.map((val, i) => String(val).padEnd(widths[i] || 10)).join('');
+  return row.map((val, i) => String(val).padEnd(widths[i] || 10)).join("");
 }
 
 interface RunningRef {
@@ -119,7 +122,7 @@ export async function updateCLI(
   totalConnectsRef: CountRef,
   messageRateTs: number[],
   rttAccumulator: RttAccumulator | null,
-  rttHistogram?: hdr.Histogram | null
+  rttHistogram?: hdr.Histogram | null,
 ): Promise<UpdateCLIResult> {
   return new Promise((resolve) => {
     let prevTime = Date.now();
@@ -128,11 +131,11 @@ export async function updateCLI(
     let startTime = Date.now();
     let resolved = false;
 
-    console.log('Starting benchmark...');
+    console.log("Starting benchmark...");
 
-    const header = ['Time', 'Total Messages', 'Message Rate', 'Connect Rate'];
+    const header = ["Time", "Total Messages", "Message Rate", "Connect Rate"];
     if (rttAccumulator) {
-      header.push('Avg RTT (ms)');
+      header.push("Avg RTT (ms)");
     }
     console.log(formatRow(header));
     const perSecondStats: PerSecondStat[] = [];
@@ -168,14 +171,14 @@ export async function updateCLI(
       if (rttAccumulator) {
         if (rttAccumulator.totalCount > 0) {
           avgRttMs = rttAccumulator.getAverage();
-          metrics.push(avgRttMs ? avgRttMs.toFixed(3) : '--');
-          
+          metrics.push(avgRttMs ? avgRttMs.toFixed(3) : "--");
+
           // We don't need to transfer values anymore since they're
           // already being recorded directly in the histogram
-          
+
           rttAccumulator.reset();
         } else {
-          metrics.push('--');
+          metrics.push("--");
         }
       }
 
@@ -183,14 +186,15 @@ export async function updateCLI(
         second: Math.floor((now - startTime) / 1000),
         messages: totalMessagesRef.value,
         messageRate: Number(messageRate.toFixed(2)),
-        avgRttMs: avgRttMs !== null ? Number(avgRttMs.toFixed(3)) : null
+        avgRttMs: avgRttMs !== null ? Number(avgRttMs.toFixed(3)) : null,
       });
 
       console.log(formatRow(metrics));
 
       const shouldStop =
+        !isRunningRef.value ||
         (messageLimit > 0 && totalMessagesRef.value >= messageLimit) ||
-        (testTime > 0 && now - startTime >= testTime * 1000 && totalMessagesRef.value !== 0);
+        (testTime > 0 && now - startTime >= testTime * 1000);
 
       if (shouldStop && !resolved) {
         resolved = true;
@@ -200,9 +204,9 @@ export async function updateCLI(
       }
     }, updateInterval * 1000);
 
-    process.on('SIGINT', () => {
+    process.on("SIGINT", () => {
       if (!resolved) {
-        console.log('\nReceived Ctrl-C - shutting down');
+        console.log("\nReceived Ctrl-C - shutting down");
         clearInterval(interval);
         isRunningRef.value = false;
         resolved = true;
@@ -220,33 +224,35 @@ export function writeFinalResults(
   totalSubscribed: number,
   messageRateTs: number[],
   rttHistogram: hdr.Histogram | null,
-  perSecondStats: PerSecondStat[]
+  perSecondStats: PerSecondStat[],
+  extra: Partial<BenchmarkResult> = {},
 ): void {
-  const duration = (end - start)/1000;
+  const duration = (end - start) / 1000;
   const messageRate = totalMessages / duration;
 
-  console.log('#################################################');
+  console.log("#################################################");
   console.log(`Total Duration: ${duration.toFixed(6)} Seconds`);
   console.log(`Message Rate: ${messageRate.toFixed(6)} msg/sec`);
 
   const result: BenchmarkResult = {
+    ...extra,
     StartTime: Math.floor(start),
     Duration: duration,
     MessageRate: messageRate,
     TotalMessages: totalMessages,
     TotalSubscriptions: totalSubscribed,
     MessageRateTs: messageRateTs,
-    OSSDistributedSlots: argv['oss-cluster-api-distribute-subscribers'],
+    OSSDistributedSlots: argv["oss-cluster-api-distribute-subscribers"],
     Addresses: [`${argv.host}:${argv.port}`],
-    PerSecondStats: perSecondStats
+    PerSecondStats: perSecondStats,
   };
 
-  if (argv['rate-limit'] && argv['rate-limit'] > 0) {
-    result.RateLimit = argv['rate-limit'];
-    console.log(`Rate Limit: ${argv['rate-limit']} ops/sec`);
+  if (argv["rate-limit"] && argv["rate-limit"] > 0) {
+    result.RateLimit = argv["rate-limit"];
+    console.log(`Rate Limit: ${argv["rate-limit"]} ops/sec`);
   }
 
-  if (argv['measure-rtt-latency'] && rttHistogram) {
+  if (argv["measure-rtt-latency"] && rttHistogram) {
     const avgRtt = rttHistogram.mean / 1000; // Convert from μs to ms
     const p50 = rttHistogram.getValueAtPercentile(50) / 1000;
     const p95 = rttHistogram.getValueAtPercentile(95) / 1000;
@@ -259,7 +265,7 @@ export function writeFinalResults(
       P95Ms: Number(p95.toFixed(3)),
       P99Ms: Number(p99.toFixed(3)),
       P999Ms: Number(p999.toFixed(3)),
-      totalCount: rttHistogram.totalCount
+      totalCount: rttHistogram.totalCount,
     };
 
     console.log(`Avg  RTT       ${avgRtt.toFixed(3)} ms`);
@@ -267,13 +273,15 @@ export function writeFinalResults(
     console.log(`P95  RTT       ${p95.toFixed(3)} ms`);
     console.log(`P99  RTT       ${p99.toFixed(3)} ms`);
     console.log(`P999 RTT       ${p999.toFixed(3)} ms`);
-    console.log(`Total Messages tracked latency      ${rttHistogram.totalCount} messages`);
+    console.log(
+      `Total Messages tracked latency      ${rttHistogram.totalCount} messages`,
+    );
   }
 
-  console.log('#################################################');
+  console.log("#################################################");
 
-  if (argv['json-out-file']) {
-    fs.writeFileSync(argv['json-out-file'], JSON.stringify(result, null, 2));
-    console.log(`Results written to ${argv['json-out-file']}`);
+  if (argv["json-out-file"]) {
+    fs.writeFileSync(argv["json-out-file"], JSON.stringify(result, null, 2));
+    console.log(`Results written to ${argv["json-out-file"]}`);
   }
 }
