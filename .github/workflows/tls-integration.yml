@@ -1,0 +1,20 @@
+name: TLS benchmark integration
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  redis-tls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build pinned Node, Redis and OpenSSL test fixture
+        run: docker build -f tests/tls/Dockerfile -t redis-mixed-tls-test .
+      - name: Exercise standalone, cluster, reconnects and mismatch controls
+        run: docker run --rm redis-mixed-tls-test
