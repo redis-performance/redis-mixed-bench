@@ -35,3 +35,5 @@ build/
 
 dump.rdb
 test-results_*
+# Local TLS integration fixtures and runtimes
+.tls-test/
